@@ -1,0 +1,9 @@
+Django>=4.2,<5.0
+djangorestframework>=3.14
+django-rest-passwordreset>=1.4
+PyYAML>=6.0
+requests>=2.31
+ujson>=5.8
+psycopg2-binary>=2.9
+python-dotenv>=1.0
+gunicorn>=21.2
