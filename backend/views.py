@@ -12,6 +12,7 @@ from rest_framework.authtoken.models import Token
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.permissions import AllowAny
+from backend.emails import send_order_to_admin, send_order_confirmation_to_client
 
 from backend.models import (
     User, Shop, Category, Product, ProductInfo, Parameter,
@@ -308,7 +309,6 @@ class OrderView(APIView):
         if not basket.ordered_items.exists():
             return JsonResponse({'Status': False, 'Errors': 'Корзина пуста'})
 
-        # Проверка активности магазинов
         inactive_shops = (
             Shop.objects
             .filter(productinfo__orderitem__order=basket, state=False)
@@ -324,6 +324,13 @@ class OrderView(APIView):
         basket.state = 'new'
         basket.contact = contact
         basket.save()
+
+        try:
+            send_order_to_admin(basket)
+            send_order_confirmation_to_client(basket)
+        except Exception as e:
+            print(f"[emails] Не удалось отправить письма по заказу #{basket.id}: {e}")
+
         return JsonResponse({'Status': True, 'order_id': basket.id})
 
 

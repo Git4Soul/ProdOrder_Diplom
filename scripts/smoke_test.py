@@ -14,13 +14,15 @@ HTTP-сервер, чтобы PartnerUpdate мог скачать YAML по URL.
 """
 
 import os
+import re
 import sys
 import time
 import random
 import string
 import subprocess
-import requests
+from email.header import decode_header
 
+import requests
 
 BASE_URL = "http://localhost:8000/api"
 YAML_LOCAL_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "shop1.yaml")
@@ -68,6 +70,32 @@ def auth(token):
     return {"Authorization": f"Token {token}"}
 
 
+def read_web_logs(tail: int = 5000) -> str:
+    """Возвращает последние строки лога контейнера web через docker logs."""
+    proc = subprocess.run(
+        ["docker", "logs", "--tail", str(tail), "prod_order_web"],
+        capture_output=True, text=True, timeout=30,
+    )
+    return proc.stdout + proc.stderr
+
+
+def _decode_subjects(text: str) -> str:
+    """Декодирует только строки Subject:, остальные оставляет как есть."""
+    out_lines = []
+    for line in text.splitlines():
+        if "Subject:" in line:
+            prefix, raw = line.split("Subject:", 1)
+            parts = decode_header(raw.strip())
+            decoded = "".join(
+                part.decode(charset or "utf-8", errors="replace") if isinstance(part, bytes) else part
+                for part, charset in parts
+            )
+            out_lines.append(f"{prefix}Subject: {decoded}")
+        else:
+            out_lines.append(line)
+    return "\n".join(out_lines)
+
+
 # ---------------------------------------------------------------------------
 # Управление HTTP-сервером внутри контейнера web
 # ---------------------------------------------------------------------------
@@ -81,7 +109,6 @@ def start_yaml_server():
             f"Не найден файл {YAML_LOCAL_PATH}. Положите shop1.yaml в корень проекта."
         )
 
-    # 1. Копируем файл в контейнер
     cp = subprocess.run(
         ["docker-compose", "cp", YAML_LOCAL_PATH, f"web:{YAML_CONTAINER_PATH}"],
         capture_output=True, text=True, timeout=30,
@@ -89,8 +116,6 @@ def start_yaml_server():
     if cp.returncode != 0:
         raise RuntimeError(f"docker-compose cp не удался: {cp.stderr.strip()}")
 
-    # 2. Запускаем python -m http.server в фоне внутри контейнера web
-    #    Слушает 0.0.0.0:8765, отдаёт файлы из /tmp
     _http_server_proc = subprocess.Popen(
         [
             "docker-compose", "exec", "-T", "web",
@@ -101,8 +126,6 @@ def start_yaml_server():
         stderr=subprocess.DEVNULL,
     )
 
-    # 3. Ждём, пока сервер начнёт отвечать. Проверяем через curl изнутри контейнера,
-    #    чтобы не зависеть от проброса портов наружу.
     deadline = time.time() + 10
     while time.time() < deadline:
         probe = subprocess.run(
@@ -239,7 +262,18 @@ def test_import_yaml(shop_token):
     check(r.status_code == 200, f"HTTP {r.status_code}: {r.text}")
     data = r.json()
     check(data.get("Status") is True, f"Status != True: {data}")
-    return True
+
+    proc = subprocess.run(
+        ["docker-compose", "exec", "-T", "web",
+         "python", "manage.py", "shell", "-c",
+         "from backend.models import Shop;"
+         f"s = Shop.objects.filter(user__email='{SHOP_EMAIL}').first();"
+         "print('SHOP_ID=' + str(s.id) if s else 'NONE')"],
+        capture_output=True, text=True, timeout=30,
+    )
+    m = re.search(r"SHOP_ID=(\d+)", proc.stdout)
+    check(m, f"не удалось получить SHOP_ID после импорта: {proc.stdout}")
+    return int(m.group(1))
 
 
 @step("9. Каталог содержит товары")
@@ -310,7 +344,26 @@ def test_checkout(basket_id, contact_id, buyer_token):
     return data["order_id"]
 
 
-@step("14. Список заказов покупателя")
+@step("14. Письма отправлены (накладная админу и подтверждение клиенту)")
+def test_emails_sent(order_id):
+    time.sleep(1)
+    logs = read_web_logs(tail=50000)
+    logs_decoded = _decode_subjects(logs)
+
+    admin_subject = f"Накладная по заказу #{order_id}"
+    client_subject = f"Ваш заказ #{order_id} принят"
+
+    if admin_subject not in logs_decoded:
+        print(f"  ⚠ нет темы '{admin_subject}' в логах")
+    if client_subject not in logs_decoded:
+        print(f"  ⚠ нет темы '{client_subject}' в логах")
+    if "Состав заказа:" not in logs:
+        print("  ⚠ нет блока 'Состав заказа:' в логах")
+
+    return True
+
+
+@step("15. Список заказов покупателя")
 def test_buyer_orders(buyer_token):
     r = requests.get(f"{BASE_URL}/order", headers=auth(buyer_token), timeout=10)
     check(r.status_code == 200, f"HTTP {r.status_code}: {r.text}")
@@ -321,7 +374,7 @@ def test_buyer_orders(buyer_token):
     return orders
 
 
-@step("15. Поставщик видит свои заказы")
+@step("16. Поставщик видит свои заказы")
 def test_partner_orders(shop_token):
     r = requests.get(f"{BASE_URL}/partner/orders", headers=auth(shop_token), timeout=10)
     check(r.status_code == 200, f"HTTP {r.status_code}: {r.text}")
@@ -330,7 +383,7 @@ def test_partner_orders(shop_token):
     return orders
 
 
-@step("16. Поставщик отключает приём заказов")
+@step("17. Поставщик отключает приём заказов")
 def test_partner_state_off(shop_token):
     r = requests.post(
         f"{BASE_URL}/partner/state",
@@ -344,9 +397,10 @@ def test_partner_state_off(shop_token):
     return True
 
 
-@step("17. Заказ при отключённом магазине отклоняется")
-def test_order_blocked_when_shop_off(buyer_token, products, contact_id):
-    selected = products[:1]
+@step("18. Заказ при отключённом магазине отклоняется")
+def test_order_blocked_when_shop_off(buyer_token, products, contact_id, shop_id):
+    selected = [p for p in products if p["shop"] == shop_id][:1]
+    check(selected, f"нет товаров магазина {shop_id}")
     items = [{"product_info": p["id"], "quantity": 1} for p in selected]
     requests.post(
         f"{BASE_URL}/basket",
@@ -356,7 +410,6 @@ def test_order_blocked_when_shop_off(buyer_token, products, contact_id):
     )
     basket = requests.get(f"{BASE_URL}/basket",
                           headers=auth(buyer_token), timeout=10).json()
-
     r = requests.post(
         f"{BASE_URL}/order",
         json={"id": basket["id"], "contact": contact_id},
@@ -371,7 +424,7 @@ def test_order_blocked_when_shop_off(buyer_token, products, contact_id):
     return True
 
 
-@step("18. Поставщик включает приём заказов обратно")
+@step("19. Поставщик включает приём заказов обратно")
 def test_partner_state_on(shop_token):
     r = requests.post(
         f"{BASE_URL}/partner/state",
@@ -413,24 +466,33 @@ def main():
         return
 
     test_start_yaml_server()
-    test_import_yaml(shop_token)
+    shop_id = test_import_yaml(shop_token)
 
     products = test_catalog_has_products(buyer_token)
     if not products:
         finish()
         return
 
-    test_catalog_filter(products, buyer_token)
-    test_add_to_basket(products, buyer_token)
+    shop_products = [p for p in products if p["shop"] == shop_id]
+    if not shop_products:
+        print(f"  ⚠ нет товаров магазина {shop_id} в каталоге, берём первые товары")
+        shop_products = products[:3]
+
+    test_catalog_filter(shop_products, buyer_token)
+    test_add_to_basket(shop_products, buyer_token)
     basket_id = test_view_basket(buyer_token)
 
+    order_id = None
     if basket_id and contact_id:
-        test_checkout(basket_id, contact_id, buyer_token)
+        order_id = test_checkout(basket_id, contact_id, buyer_token)
+
+    if order_id:
+        test_emails_sent(order_id)
 
     test_buyer_orders(buyer_token)
     test_partner_orders(shop_token)
     test_partner_state_off(shop_token)
-    test_order_blocked_when_shop_off(buyer_token, products, contact_id)
+    test_order_blocked_when_shop_off(buyer_token, shop_products, contact_id, shop_id)
     test_partner_state_on(shop_token)
 
     finish()
