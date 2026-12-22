@@ -1,4 +1,6 @@
-from django.contrib import admin
+from django.contrib import admin, messages
+
+from backend.emails import send_order_status_notification
 from backend.models import (
     User, Shop, Category, Product, ProductInfo, Parameter,
     ProductParameter, Contact, Order, OrderItem
@@ -60,14 +62,72 @@ class ContactAdmin(admin.ModelAdmin):
 class OrderItemInline(admin.TabularInline):
     model = OrderItem
     extra = 0
+    readonly_fields = ('product_info', 'quantity')
 
 
 @admin.register(Order)
 class OrderAdmin(admin.ModelAdmin):
-    list_display = ('id', 'user', 'dt', 'state', 'contact')
+    list_display = ('id', 'user', 'dt', 'state', 'contact', 'total_display')
     list_filter = ('state',)
     search_fields = ('user__email',)
+    readonly_fields = ('dt',)
     inlines = [OrderItemInline]
+    actions = [
+        'mark_confirmed', 'mark_assembled', 'mark_sent',
+        'mark_delivered', 'mark_canceled',
+    ]
+
+    def total_display(self, obj):
+        total = sum(
+            item.product_info.price * item.quantity
+            for item in obj.ordered_items.all()
+        )
+        return f"{total} руб."
+    total_display.short_description = 'Сумма'
+
+    def _change_state(self, request, queryset, new_state):
+        updated = 0
+        notified = 0
+        for order in queryset:
+            if order.state == new_state:
+                continue
+            order.state = new_state
+            order.save(update_fields=['state'])
+            updated += 1
+            try:
+                send_order_status_notification(order)
+                notified += 1
+            except Exception as e:
+                self.message_user(
+                    request,
+                    f"Заказ #{order.id}: ошибка отправки письма: {e}",
+                    level=messages.WARNING,
+                )
+        self.message_user(
+            request,
+            f"Обновлено заказов: {updated}, писем отправлено: {notified}",
+            level=messages.SUCCESS,
+        )
+
+    @admin.action(description='Подтвердить заказ (confirmed)')
+    def mark_confirmed(self, request, queryset):
+        self._change_state(request, queryset, 'confirmed')
+
+    @admin.action(description='Собрать заказ (assembled)')
+    def mark_assembled(self, request, queryset):
+        self._change_state(request, queryset, 'assembled')
+
+    @admin.action(description='Отправить заказ (sent)')
+    def mark_sent(self, request, queryset):
+        self._change_state(request, queryset, 'sent')
+
+    @admin.action(description='Доставить заказ (delivered)')
+    def mark_delivered(self, request, queryset):
+        self._change_state(request, queryset, 'delivered')
+
+    @admin.action(description='Отменить заказ (canceled)')
+    def mark_canceled(self, request, queryset):
+        self._change_state(request, queryset, 'canceled')
 
 
 @admin.register(OrderItem)

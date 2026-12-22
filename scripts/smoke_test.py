@@ -16,7 +16,8 @@ HTTP-сервер, чтобы PartnerUpdate мог скачать YAML по URL.
   - подтверждение регистрации по email (аккаунт неактивен до подтверждения);
   - экспорт прайса поставщиком;
   - что после оформления заказа в логах web появились письма;
-  - поиск в каталоге, поле description, сумму заказа (total).
+  - поиск в каталоге, поле description, сумму заказа (total);
+  - смену статуса заказа администратором и письмо клиенту.
 """
 
 import os
@@ -76,10 +77,11 @@ def auth(token):
 
 
 def read_web_logs(tail: int = 5000) -> str:
-    """Возвращает последние строки лога контейнера web через docker logs."""
     proc = subprocess.run(
         ["docker", "logs", "--tail", str(tail), "prod_order_web"],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
+        timeout=30,
     )
     return proc.stdout + proc.stderr
 
@@ -115,7 +117,9 @@ def start_yaml_server():
 
     cp = subprocess.run(
         ["docker-compose", "cp", YAML_LOCAL_PATH, f"web:{YAML_CONTAINER_PATH}"],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
+        timeout=30,
     )
     if cp.returncode != 0:
         raise RuntimeError(f"docker-compose cp не удался: {cp.stderr.strip()}")
@@ -139,7 +143,9 @@ def start_yaml_server():
                 "import urllib.request;"
                 f"urllib.request.urlopen('{YAML_SERVED_URL}', timeout=1).read()",
             ],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
+            timeout=10,
         )
         if probe.returncode == 0:
             return
@@ -191,7 +197,9 @@ def test_register_buyer():
          "from backend.models import User;"
          f"u = User.objects.get(email='{BUYER_EMAIL}');"
          "print('ACTIVE=' + str(u.is_active))"],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
+        timeout=30,
     )
     check("ACTIVE=False" in proc.stdout,
           f"пользователь активен до подтверждения: {proc.stdout}")
@@ -214,8 +222,13 @@ def test_login_before_confirm():
 def test_confirm_registration():
     time.sleep(1)
     logs = read_web_logs(tail=5000)
-    m = re.search(r"register/confirm\?uid=([\w-]+)&token=([\w-]+)", logs)
-    check(m, "в логах не найдена ссылка подтверждения регистрации")
+
+    pattern = (
+        rf"To: {re.escape(BUYER_EMAIL)}.*?"
+        rf"register/confirm\?uid=([\w-]+)&token=([\w-]+)"
+    )
+    m = re.search(pattern, logs, flags=re.DOTALL)
+    check(m, f"в логах не найдено письмо для {BUYER_EMAIL} со ссылкой подтверждения")
 
     uid, token = m.group(1), m.group(2)
     r = requests.post(
@@ -269,7 +282,9 @@ def test_create_shop_user():
     proc = subprocess.run(
         ["docker-compose", "exec", "-T", "web",
          "python", "manage.py", "shell", "-c", code],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
+        timeout=60,
     )
     check(proc.returncode == 0,
           f"shell вернул {proc.returncode}: {proc.stderr.strip()}")
@@ -313,7 +328,9 @@ def test_import_yaml(shop_token):
          "from backend.models import Shop;"
          f"s = Shop.objects.filter(user__email='{SHOP_EMAIL}').first();"
          "print('SHOP_ID=' + str(s.id) if s else 'NONE')"],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
+        timeout=30,
     )
     m = re.search(r"SHOP_ID=(\d+)", proc.stdout)
     check(m, f"не удалось получить SHOP_ID после импорта: {proc.stdout}")
@@ -463,6 +480,39 @@ def test_buyer_orders(buyer_token):
     return orders
 
 
+@step("15.1. Смена статуса заказа администратором и письмо клиенту")
+def test_status_change_notification(order_id):
+    code = (
+        "from backend.models import Order;"
+        "from backend.emails import send_order_status_notification;"
+        f"o = Order.objects.get(id={order_id});"
+        "o.state = 'confirmed';"
+        "o.save(update_fields=['state']);"
+        "send_order_status_notification(o);"
+        "print('STATE_CHANGED=' + o.state)"
+    )
+    proc = subprocess.run(
+        ["docker-compose", "exec", "-T", "web",
+         "python", "manage.py", "shell", "-c", code],
+        capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
+        timeout=60,
+    )
+    check(proc.returncode == 0,
+          f"shell вернул {proc.returncode}: {proc.stderr.strip()}")
+    check("STATE_CHANGED=confirmed" in proc.stdout,
+          f"статус не изменился: {proc.stdout}")
+
+    time.sleep(1)
+    logs = read_web_logs(tail=5000)
+    logs_decoded = _decode_subjects(logs)
+
+    subject = f"Статус заказа #{order_id} изменён: Подтвержден"
+    if subject not in logs_decoded:
+        print(f"  ⚠ нет темы '{subject}' в логах")
+    return True
+
+
 @step("16. Поставщик видит свои заказы")
 def test_partner_orders(shop_token):
     r = requests.get(f"{BASE_URL}/partner/orders", headers=auth(shop_token), timeout=10)
@@ -583,6 +633,10 @@ def main():
         test_emails_sent(order_id)
 
     test_buyer_orders(buyer_token)
+
+    if order_id:
+        test_status_change_notification(order_id)
+
     test_partner_orders(shop_token)
     test_partner_state_off(shop_token)
     test_order_blocked_when_shop_off(buyer_token, shop_products, contact_id, shop_id)

@@ -110,3 +110,22 @@ def send_order_confirmation_to_client(order: Order) -> None:
         recipient_list=[order.user.email],
         fail_silently=False,
     )
+
+
+def send_order_status_notification(order: Order) -> None:
+    """Уведомляет клиента о смене статуса заказа."""
+    subject = f"Статус заказа #{order.id} изменён: {order.get_state_display()}"
+    message = (
+        f"Здравствуйте, {order.user.first_name or order.user.email}!\n\n"
+        f"Статус вашего заказа #{order.id} изменён на: {order.get_state_display()}.\n\n"
+        f"Состав заказа:\n{_format_order_items(order)}\n\n"
+        f"Дата: {order.dt.strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+        f"Спасибо за заказ!"
+    )
+    send_mail(
+        subject=subject,
+        message=message,
+        from_email=settings.DEFAULT_FROM_EMAIL,
+        recipient_list=[order.user.email],
+        fail_silently=False,
+    )

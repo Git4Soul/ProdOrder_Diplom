@@ -7,3 +7,4 @@ ujson>=5.8
 psycopg2-binary>=2.9
 python-dotenv>=1.0
 gunicorn>=21.2
+whitenoise>=6.6
