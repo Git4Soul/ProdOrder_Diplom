@@ -1,11 +1,12 @@
 import ujson as json
 from requests import get
+import yaml
 from yaml import load as load_yaml, Loader
 from django.core.exceptions import ValidationError
 from django.core.validators import URLValidator
 from django.db import IntegrityError
 from django.db.models import Q
-from django.http import JsonResponse
+from django.http import JsonResponse, HttpResponse
 from django.contrib.auth import authenticate
 from rest_framework.authtoken.models import Token
 from rest_framework.response import Response
@@ -18,15 +19,15 @@ from backend.tokens import account_activation_token
 from backend.emails import (
     send_order_to_admin,
     send_order_confirmation_to_client,
-    send_registration_confirmation,
+    send_registration_confirmation
 )
 
 from backend.models import (
     User, Shop, Category, Product, ProductInfo, Parameter,
-    ProductParameter, Contact, Order, OrderItem, STATE_CHOICES
+    ProductParameter, Contact, Order, OrderItem
 )
 from backend.serializers import (
-    ContactSerializer, UserSerializer, CategorySerializer, ShopSerializer,
+    ContactSerializer, UserSerializer, CategorySerializer,
     ProductInfoSerializer, OrderSerializer
 )
 
@@ -492,6 +493,64 @@ class PartnerUpdate(APIView):
 
         return JsonResponse({'Status': True})
 
+
+class PartnerExport(APIView):
+    """Поставщик: экспорт своего прайса в YAML."""
+
+    def get(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return JsonResponse({'Status': False, 'Error': 'Log in required'}, status=403)
+        if request.user.type != 'shop':
+            return JsonResponse({'Status': False, 'Error': 'Только для магазинов'}, status=403)
+
+        shop = Shop.objects.filter(user_id=request.user.id).first()
+        if not shop:
+            return JsonResponse({'Status': False, 'Error': 'Магазин не найден'}, status=404)
+
+        # Собираем товары магазина
+        product_infos = (
+            ProductInfo.objects
+            .filter(shop_id=shop.id)
+            .select_related('product__category')
+            .prefetch_related('product_parameters__parameter')
+        )
+
+        # Формируем структуру, совместимую с shop1.yaml
+        goods = []
+        for pi in product_infos:
+            parameters = {
+                pp.parameter.name: pp.value
+                for pp in pi.product_parameters.all()
+            }
+            goods.append({
+                'id': pi.external_id,
+                'category': pi.product.category_id,
+                'model': pi.model,
+                'name': pi.product.name,
+                'price': pi.price,
+                'price_rrc': pi.price_rrc,
+                'quantity': pi.quantity,
+                'parameters': parameters,
+            })
+
+        # Категории, к которым относятся товары магазина
+        category_ids = {pi.product.category_id for pi in product_infos}
+        categories = [
+            {'id': c.id, 'name': c.name}
+            for c in Category.objects.filter(id__in=category_ids)
+        ]
+
+        data = {
+            'shop': shop.name,
+            'categories': categories,
+            'goods': goods,
+        }
+
+        yaml_text = yaml.dump(data, allow_unicode=True, sort_keys=False)
+
+        response = HttpResponse(yaml_text, content_type='application/yaml')
+        response['Content-Disposition'] = f'attachment; filename="shop_{shop.id}_export.yaml"'
+        return response
 
 class PartnerOrders(APIView):
     """Поставщик: список заказов с товарами из его прайса."""

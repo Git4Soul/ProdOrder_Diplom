@@ -14,8 +14,8 @@ HTTP-сервер, чтобы PartnerUpdate мог скачать YAML по URL.
 
 Также проверяет:
   - подтверждение регистрации по email (аккаунт неактивен до подтверждения);
-  - что после оформления заказа в логах web появились письма (накладная админу
-    и подтверждение клиенту);
+  - экспорт прайса поставщиком;
+  - что после оформления заказа в логах web появились письма;
   - поиск в каталоге, поле description, сумму заказа (total).
 """
 
@@ -35,7 +35,6 @@ YAML_LOCAL_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(_
 YAML_CONTAINER_PATH = "/tmp/shop1.yaml"
 YAML_SERVED_URL = "http://127.0.0.1:8765/shop1.yaml"   # адрес внутри контейнера web
 
-# Уникальный суффикс, чтобы повторные запуски не конфликтовали по email
 SUFFIX = f"{int(time.time())}_{''.join(random.choices(string.ascii_lowercase, k=4))}"
 BUYER_EMAIL = f"buyer_{SUFFIX}@example.com"
 SHOP_EMAIL = f"shop_{SUFFIX}@example.com"
@@ -107,7 +106,6 @@ def _decode_subjects(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 def start_yaml_server():
-    """Копирует shop1.yaml в контейнер и поднимает внутри web HTTP-сервер на 8765."""
     global _http_server_proc
 
     if not os.path.isfile(YAML_LOCAL_PATH):
@@ -151,7 +149,6 @@ def start_yaml_server():
 
 
 def stop_yaml_server():
-    """Останавливает фоновый HTTP-сервер."""
     global _http_server_proc
     if _http_server_proc is not None:
         _http_server_proc.terminate()
@@ -189,7 +186,6 @@ def test_register_buyer():
     data = r.json()
     check(data.get("Status") is True, f"Status != True: {data}")
 
-    # Проверяем через shell, что пользователь создан с is_active=False
     proc = subprocess.run(
         ["docker-compose", "exec", "-T", "web", "python", "manage.py", "shell", "-c",
          "from backend.models import User;"
@@ -202,7 +198,7 @@ def test_register_buyer():
     return data["user_id"]
 
 
-@step("2.5. Логин до подтверждения отклоняется")
+@step("2.1. Логин до подтверждения отклоняется")
 def test_login_before_confirm():
     r = requests.post(
         f"{BASE_URL}/user/login",
@@ -214,7 +210,7 @@ def test_login_before_confirm():
     return True
 
 
-@step("2.6. Подтверждение регистрации по токену из логов")
+@step("2.2. Подтверждение регистрации по токену из логов")
 def test_confirm_registration():
     time.sleep(1)
     logs = read_web_logs(tail=5000)
@@ -324,6 +320,21 @@ def test_import_yaml(shop_token):
     return int(m.group(1))
 
 
+@step("8.1. Экспорт прайса поставщиком")
+def test_export_yaml(shop_token):
+    r = requests.get(
+        f"{BASE_URL}/partner/export",
+        headers=auth(shop_token),
+        timeout=10,
+    )
+    check(r.status_code == 200, f"HTTP {r.status_code}: {r.text}")
+    check("yaml" in r.headers.get("Content-Type", "").lower(),
+          f"Content-Type не YAML: {r.headers.get('Content-Type')}")
+    check("goods:" in r.text, "в ответе нет секции goods")
+    check("categories:" in r.text, "в ответе нет секции categories")
+    return r.text
+
+
 @step("9. Каталог содержит товары (и поле description)")
 def test_catalog_has_products(buyer_token):
     r = requests.get(f"{BASE_URL}/products", headers=auth(buyer_token), timeout=10)
@@ -342,7 +353,6 @@ def test_catalog_has_products(buyer_token):
 def test_catalog_filter_and_search(products, buyer_token):
     shop_id = products[0]["shop"]
 
-    # фильтр по магазину
     r = requests.get(
         f"{BASE_URL}/products",
         params={"shop_id": shop_id},
@@ -354,7 +364,6 @@ def test_catalog_filter_and_search(products, buyer_token):
     check(all(p["shop"] == shop_id for p in items),
           "фильтр по shop_id не работает")
 
-    # поиск по названию
     sample_name = products[0]["product"]["name"]
     query = sample_name[:6]
     r = requests.get(
@@ -431,7 +440,7 @@ def test_emails_sent(order_id):
     if "Состав заказа:" not in logs:
         print("  ⚠ нет блока 'Состав заказа:' в логах")
 
-    return True   # мягкий шаг: всегда OK, только предупреждения
+    return True
 
 
 @step("15. Список заказов покупателя (и проверка total)")
@@ -550,6 +559,7 @@ def main():
 
     test_start_yaml_server()
     shop_id = test_import_yaml(shop_token)
+    test_export_yaml(shop_token)
 
     products = test_catalog_has_products(buyer_token)
     if not products:
