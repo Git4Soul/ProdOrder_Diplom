@@ -12,8 +12,11 @@
 Скрипт копирует его в контейнер web и поднимает внутри контейнера временный
 HTTP-сервер, чтобы PartnerUpdate мог скачать YAML по URL.
 
-Также проверяет, что после оформления заказа в логах контейнера web появились
-письма: накладная администратору и подтверждение клиенту (через console.EmailBackend).
+Также проверяет:
+  - подтверждение регистрации по email (аккаунт неактивен до подтверждения);
+  - что после оформления заказа в логах web появились письма (накладная админу
+    и подтверждение клиенту);
+  - поиск в каталоге, поле description, сумму заказа (total).
 """
 
 import os
@@ -170,7 +173,7 @@ def test_api_alive():
     return True
 
 
-@step("2. Регистрация покупателя")
+@step("2. Регистрация покупателя (аккаунт неактивен до подтверждения)")
 def test_register_buyer():
     r = requests.post(
         f"{BASE_URL}/user/register",
@@ -185,10 +188,52 @@ def test_register_buyer():
     check(r.status_code == 200, f"HTTP {r.status_code}: {r.text}")
     data = r.json()
     check(data.get("Status") is True, f"Status != True: {data}")
+
+    # Проверяем через shell, что пользователь создан с is_active=False
+    proc = subprocess.run(
+        ["docker-compose", "exec", "-T", "web", "python", "manage.py", "shell", "-c",
+         "from backend.models import User;"
+         f"u = User.objects.get(email='{BUYER_EMAIL}');"
+         "print('ACTIVE=' + str(u.is_active))"],
+        capture_output=True, text=True, timeout=30,
+    )
+    check("ACTIVE=False" in proc.stdout,
+          f"пользователь активен до подтверждения: {proc.stdout}")
     return data["user_id"]
 
 
-@step("3. Логин покупателя")
+@step("2.5. Логин до подтверждения отклоняется")
+def test_login_before_confirm():
+    r = requests.post(
+        f"{BASE_URL}/user/login",
+        json={"email": BUYER_EMAIL, "password": PASSWORD},
+        timeout=10,
+    )
+    check(r.status_code == 403,
+          f"ожидался 403, получен {r.status_code}: {r.text}")
+    return True
+
+
+@step("2.6. Подтверждение регистрации по токену из логов")
+def test_confirm_registration():
+    time.sleep(1)
+    logs = read_web_logs(tail=5000)
+    m = re.search(r"register/confirm\?uid=([\w-]+)&token=([\w-]+)", logs)
+    check(m, "в логах не найдена ссылка подтверждения регистрации")
+
+    uid, token = m.group(1), m.group(2)
+    r = requests.post(
+        f"{BASE_URL}/user/register/confirm",
+        json={"uid": uid, "token": token},
+        timeout=10,
+    )
+    check(r.status_code == 200, f"HTTP {r.status_code}: {r.text}")
+    data = r.json()
+    check(data.get("Status") is True, f"Status != True: {data}")
+    return True
+
+
+@step("3. Логин покупателя (после подтверждения)")
 def test_login_buyer():
     r = requests.post(
         f"{BASE_URL}/user/login",
@@ -287,7 +332,6 @@ def test_catalog_has_products(buyer_token):
     check(isinstance(items, list) and len(items) > 0,
           f"каталог пуст: {items}")
 
-    # проверка поля description у товара
     for p in items:
         check("description" in p["product"],
               f"у товара {p['id']} нет поля 'description' в product")
@@ -310,9 +354,8 @@ def test_catalog_filter_and_search(products, buyer_token):
     check(all(p["shop"] == shop_id for p in items),
           "фильтр по shop_id не работает")
 
-    # поиск по названию (используем подстроку из первого товара)
+    # поиск по названию
     sample_name = products[0]["product"]["name"]
-    # берём 4-6 символов из середины/начала, чтобы не зависеть от регистра
     query = sample_name[:6]
     r = requests.get(
         f"{BASE_URL}/products",
@@ -323,11 +366,6 @@ def test_catalog_filter_and_search(products, buyer_token):
     check(r.status_code == 200, f"HTTP {r.status_code}: {r.text}")
     found = r.json()
     check(len(found) > 0, f"поиск по '{query}' не дал результатов")
-    check(
-        any(query.lower() in p["product"]["name"].lower() for p in found),
-        f"поиск по '{query}' вернул товары без совпадения в названии",
-    )
-    # все найденные товары должны содержать query в названии (icontains)
     check(
         all(query.lower() in p["product"]["name"].lower() for p in found),
         f"поиск по '{query}' вернул товары, не содержащие '{query}' в названии",
@@ -405,7 +443,6 @@ def test_buyer_orders(buyer_token):
     check(all(o["state"] != "basket" for o in orders),
           "корзина попала в список заказов")
 
-    # проверка total = сумма price * quantity по позициям
     for o in orders:
         check("total" in o, f"у заказа #{o['id']} нет поля 'total'")
         expected = sum(
@@ -495,6 +532,9 @@ def main():
     test_api_alive()
 
     test_register_buyer()
+    test_login_before_confirm()
+    test_confirm_registration()
+
     buyer_token = test_login_buyer()
     if not buyer_token:
         finish()

@@ -7,12 +7,19 @@ from django.db import IntegrityError
 from django.db.models import Q
 from django.http import JsonResponse
 from django.contrib.auth import authenticate
-from rest_framework import status
 from rest_framework.authtoken.models import Token
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.permissions import AllowAny
-from backend.emails import send_order_to_admin, send_order_confirmation_to_client
+from django.utils.http import urlsafe_base64_decode
+from django.utils.encoding import force_str
+from backend.tokens import account_activation_token
+
+from backend.emails import (
+    send_order_to_admin,
+    send_order_confirmation_to_client,
+    send_registration_confirmation,
+)
 
 from backend.models import (
     User, Shop, Category, Product, ProductInfo, Parameter,
@@ -42,20 +49,70 @@ class RegisterAccount(APIView):
                 company=request.data.get('company', ''),
                 position=request.data.get('position', ''),
                 type='buyer',
-                is_active=True,
+                is_active=False,          # аккаунт неактивен до подтверждения
             )
         except IntegrityError:
             return JsonResponse({'Status': False, 'Errors': 'Пользователь с таким email уже существует'})
 
-        return JsonResponse({'Status': True, 'user_id': user.id})
+        # Отправка письма с подтверждением
+        try:
+            send_registration_confirmation(user)
+        except Exception as e:
+            print(f"[emails] Не удалось отправить письмо регистрации: {e}")
+
+        return JsonResponse({
+            'Status': True,
+            'user_id': user.id,
+            'message': 'Письмо с подтверждением отправлено на email',
+        })
 
 
 class ConfirmAccount(APIView):
-    """Заглушка подтверждения email (для реализации позднее)."""
+    """Подтверждение регистрации по токену из письма (GET и POST)."""
     permission_classes = [AllowAny]
 
+    def get(self, request, *args, **kwargs):
+        uid = request.query_params.get('uid')
+        token = request.query_params.get('token')
+        return self._confirm(uid, token)
+
     def post(self, request, *args, **kwargs):
-        return JsonResponse({'Status': True})
+        uid = request.data.get('uid')
+        token = request.data.get('token')
+        return self._confirm(uid, token)
+
+    def _confirm(self, uid, token):
+        if not uid or not token:
+            return JsonResponse(
+                {'Status': False, 'Errors': 'Не указаны uid или token'},
+                status=400,
+            )
+
+        try:
+            user_id = force_str(urlsafe_base64_decode(uid))
+            user = User.objects.get(pk=user_id)
+        except (TypeError, ValueError, OverflowError, User.DoesNotExist):
+            return JsonResponse(
+                {'Status': False, 'Errors': 'Неверная ссылка подтверждения'},
+                status=400,
+            )
+
+        if user.is_active:
+            return JsonResponse(
+                {'Status': False, 'Errors': 'Аккаунт уже активирован'},
+                status=400,
+            )
+
+        if not account_activation_token.check_token(user, token):
+            return JsonResponse(
+                {'Status': False, 'Errors': 'Токен недействителен или истёк'},
+                status=400,
+            )
+
+        user.is_active = True
+        user.save(update_fields=['is_active'])
+
+        return JsonResponse({'Status': True, 'message': 'Аккаунт активирован'})
 
 
 class LoginAccount(APIView):
@@ -65,10 +122,15 @@ class LoginAccount(APIView):
     def post(self, request, *args, **kwargs):
         if {'email', 'password'}.issubset(request.data):
             user = authenticate(request, username=request.data['email'], password=request.data['password'])
-            if user is not None and user.is_active:
-                token, _ = Token.objects.get_or_create(user=user)
-                return JsonResponse({'Status': True, 'token': token.key})
-            return JsonResponse({'Status': False, 'Errors': 'Не удалось авторизоваться'}, status=403)
+            if user is None:
+                return JsonResponse({'Status': False, 'Errors': 'Не удалось авторизоваться'}, status=403)
+            if not user.is_active:
+                return JsonResponse(
+                    {'Status': False, 'Errors': 'Аккаунт не подтверждён. Проверьте email.'},
+                    status=403,
+                )
+            token, _ = Token.objects.get_or_create(user=user)
+            return JsonResponse({'Status': True, 'token': token.key})
         return JsonResponse({'Status': False, 'Errors': 'Не указаны все необходимые аргументы'}, status=400)
 
 

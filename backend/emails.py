@@ -1,7 +1,37 @@
-from django.conf import settings
 from django.core.mail import send_mail
+from django.conf import settings
+from django.utils.http import urlsafe_base64_encode
+from django.utils.encoding import force_bytes
+from backend.tokens import account_activation_token
 
 from backend.models import Order
+
+def send_registration_confirmation(user):
+    """Отправляет письмо с токеном подтверждения регистрации."""
+    uid = urlsafe_base64_encode(force_bytes(user.pk))
+    token = account_activation_token.make_token(user)
+
+    # Ссылка ведёт на API-эндпоинт подтверждения
+    confirm_url = (
+        f"http://localhost:8000/api/user/register/confirm"
+        f"?uid={uid}&token={token}"
+    )
+
+    subject = "Подтверждение регистрации в ProdOrder"
+    message = (
+        f"Здравствуйте, {user.first_name or user.email}!\n\n"
+        f"Для завершения регистрации перейдите по ссылке:\n"
+        f"{confirm_url}\n\n"
+        f"Если вы не регистрировались — просто игнорируйте это письмо."
+    )
+
+    send_mail(
+        subject=subject,
+        message=message,
+        from_email=settings.DEFAULT_FROM_EMAIL,
+        recipient_list=[user.email],
+        fail_silently=False,
+    )
 
 
 def _format_order_items(order: Order) -> str:
