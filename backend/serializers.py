@@ -36,7 +36,7 @@ class ShopSerializer(serializers.ModelSerializer):
 class ProductSerializer(serializers.ModelSerializer):
     class Meta:
         model = Product
-        fields = ('id', 'name', 'category')
+        fields = ('id', 'name', 'description', 'category')
 
 
 class ProductParameterSerializer(serializers.ModelSerializer):
@@ -70,8 +70,15 @@ class OrderItemSerializer(serializers.ModelSerializer):
 class OrderSerializer(serializers.ModelSerializer):
     ordered_items = OrderItemSerializer(read_only=True, many=True)
     contact = ContactSerializer(read_only=True)
+    total = serializers.SerializerMethodField()
 
     class Meta:
         model = Order
-        fields = ('id', 'dt', 'state', 'contact', 'ordered_items')
+        fields = ('id', 'dt', 'state', 'contact', 'ordered_items', 'total')
         read_only_fields = ('id', 'dt', 'state')
+
+    def get_total(self, obj):
+        total = 0
+        for item in obj.ordered_items.all():
+            total += item.product_info.price * item.quantity
+        return total

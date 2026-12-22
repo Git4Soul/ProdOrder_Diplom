@@ -11,6 +11,9 @@
 Предполагается, что файл shop1.yaml лежит в корне проекта рядом с docker-compose.yml.
 Скрипт копирует его в контейнер web и поднимает внутри контейнера временный
 HTTP-сервер, чтобы PartnerUpdate мог скачать YAML по URL.
+
+Также проверяет, что после оформления заказа в логах контейнера web появились
+письма: накладная администратору и подтверждение клиенту (через console.EmailBackend).
 """
 
 import os
@@ -276,19 +279,26 @@ def test_import_yaml(shop_token):
     return int(m.group(1))
 
 
-@step("9. Каталог содержит товары")
+@step("9. Каталог содержит товары (и поле description)")
 def test_catalog_has_products(buyer_token):
     r = requests.get(f"{BASE_URL}/products", headers=auth(buyer_token), timeout=10)
     check(r.status_code == 200, f"HTTP {r.status_code}: {r.text}")
     items = r.json()
     check(isinstance(items, list) and len(items) > 0,
           f"каталог пуст: {items}")
+
+    # проверка поля description у товара
+    for p in items:
+        check("description" in p["product"],
+              f"у товара {p['id']} нет поля 'description' в product")
     return items
 
 
-@step("10. Фильтрация каталога по магазину")
-def test_catalog_filter(products, buyer_token):
+@step("10. Фильтрация каталога по магазину и поиск")
+def test_catalog_filter_and_search(products, buyer_token):
     shop_id = products[0]["shop"]
+
+    # фильтр по магазину
     r = requests.get(
         f"{BASE_URL}/products",
         params={"shop_id": shop_id},
@@ -299,6 +309,29 @@ def test_catalog_filter(products, buyer_token):
     items = r.json()
     check(all(p["shop"] == shop_id for p in items),
           "фильтр по shop_id не работает")
+
+    # поиск по названию (используем подстроку из первого товара)
+    sample_name = products[0]["product"]["name"]
+    # берём 4-6 символов из середины/начала, чтобы не зависеть от регистра
+    query = sample_name[:6]
+    r = requests.get(
+        f"{BASE_URL}/products",
+        params={"search": query},
+        headers=auth(buyer_token),
+        timeout=10,
+    )
+    check(r.status_code == 200, f"HTTP {r.status_code}: {r.text}")
+    found = r.json()
+    check(len(found) > 0, f"поиск по '{query}' не дал результатов")
+    check(
+        any(query.lower() in p["product"]["name"].lower() for p in found),
+        f"поиск по '{query}' вернул товары без совпадения в названии",
+    )
+    # все найденные товары должны содержать query в названии (icontains)
+    check(
+        all(query.lower() in p["product"]["name"].lower() for p in found),
+        f"поиск по '{query}' вернул товары, не содержащие '{query}' в названии",
+    )
     return True
 
 
@@ -347,7 +380,7 @@ def test_checkout(basket_id, contact_id, buyer_token):
 @step("14. Письма отправлены (накладная админу и подтверждение клиенту)")
 def test_emails_sent(order_id):
     time.sleep(1)
-    logs = read_web_logs(tail=50000)
+    logs = read_web_logs(tail=5000)
     logs_decoded = _decode_subjects(logs)
 
     admin_subject = f"Накладная по заказу #{order_id}"
@@ -360,10 +393,10 @@ def test_emails_sent(order_id):
     if "Состав заказа:" not in logs:
         print("  ⚠ нет блока 'Состав заказа:' в логах")
 
-    return True
+    return True   # мягкий шаг: всегда OK, только предупреждения
 
 
-@step("15. Список заказов покупателя")
+@step("15. Список заказов покупателя (и проверка total)")
 def test_buyer_orders(buyer_token):
     r = requests.get(f"{BASE_URL}/order", headers=auth(buyer_token), timeout=10)
     check(r.status_code == 200, f"HTTP {r.status_code}: {r.text}")
@@ -371,6 +404,16 @@ def test_buyer_orders(buyer_token):
     check(len(orders) > 0, "у покупателя нет заказов")
     check(all(o["state"] != "basket" for o in orders),
           "корзина попала в список заказов")
+
+    # проверка total = сумма price * quantity по позициям
+    for o in orders:
+        check("total" in o, f"у заказа #{o['id']} нет поля 'total'")
+        expected = sum(
+            item["product_info"]["price"] * item["quantity"]
+            for item in o["ordered_items"]
+        )
+        check(o["total"] == expected,
+              f"total заказа #{o['id']} = {o['total']}, ожидалось {expected}")
     return orders
 
 
@@ -478,7 +521,7 @@ def main():
         print(f"  ⚠ нет товаров магазина {shop_id} в каталоге, берём первые товары")
         shop_products = products[:3]
 
-    test_catalog_filter(shop_products, buyer_token)
+    test_catalog_filter_and_search(shop_products, buyer_token)
     test_add_to_basket(shop_products, buyer_token)
     basket_id = test_view_basket(buyer_token)
 

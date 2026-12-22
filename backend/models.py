@@ -96,8 +96,9 @@ class Category(models.Model):
 
 
 class Product(models.Model):
-    """Абстрактный товар (наименование + категория)."""
+    """Абстрактный товар (наименование + категория + описание)."""
     name = models.CharField(max_length=80, verbose_name='Название')
+    description = models.TextField(verbose_name='Описание', blank=True, default='')
     category = models.ForeignKey(Category, verbose_name='Категория', on_delete=models.CASCADE)
 
     class Meta:

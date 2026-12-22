@@ -158,16 +158,20 @@ class ShopView(APIView):
 
 
 class ProductInfoView(APIView):
-    """Каталог товаров с фильтрацией по магазину и категории."""
+    """Каталог товаров с фильтрацией по магазину, категории и поиском."""
 
     def get(self, request, *args, **kwargs):
         query = Q(shop__state=True)
         shop_id = request.query_params.get('shop_id')
         category_id = request.query_params.get('category_id')
+        search = request.query_params.get('search')
+
         if shop_id:
             query &= Q(shop_id=shop_id)
         if category_id:
             query &= Q(product__category_id=category_id)
+        if search:
+            query &= Q(product__name__icontains=search)
 
         queryset = (
             ProductInfo.objects
@@ -398,9 +402,15 @@ class PartnerUpdate(APIView):
         ProductInfo.objects.filter(shop_id=shop.id).delete()
 
         for item in data.get('goods', []):
-            product, _ = Product.objects.get_or_create(
-                name=item['name'], category_id=item['category']
+            product, created = Product.objects.get_or_create(
+                name=item['name'],
+                category_id=item['category'],
+                defaults={'description': item.get('description', '')},
             )
+            # Если товар уже был, но описание пустое, а в YAML оно есть — обновим
+            if not created and item.get('description') and not product.description:
+                product.description = item['description']
+                product.save(update_fields=['description'])
             product_info = ProductInfo.objects.create(
                 product_id=product.id,
                 external_id=item['id'],
