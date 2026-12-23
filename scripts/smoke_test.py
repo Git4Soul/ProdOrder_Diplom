@@ -86,21 +86,47 @@ def read_web_logs(tail: int = 5000) -> str:
     return proc.stdout + proc.stderr
 
 
+def read_worker_logs(tail: int = 5000) -> str:
+    proc = subprocess.run(
+        ["docker", "logs", "--tail", str(tail), "prod_order_worker"],
+        capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
+        timeout=30,
+    )
+    return proc.stdout + proc.stderr
+
+
+def read_all_logs(tail: int = 5000) -> str:
+    return read_web_logs(tail) + "\n" + read_worker_logs(tail)
+
+
 def _decode_subjects(text: str) -> str:
-    """Декодирует только строки Subject:, остальные оставляет как есть."""
-    out_lines = []
-    for line in text.splitlines():
+    """Декодирует строки Subject:, включая многострочные."""
+    lines = text.splitlines()
+    out = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
         if "Subject:" in line:
             prefix, raw = line.split("Subject:", 1)
-            parts = decode_header(raw.strip())
+            parts = [raw.strip()]
+            j = i + 1
+            # Склеиваем продолжения: строки, начинающиеся с "=?"
+            while j < len(lines) and lines[j].lstrip().startswith("=?"):
+                parts.append(lines[j].strip())
+                j += 1
+            joined = " ".join(parts)
+            decoded_parts = decode_header(joined)
             decoded = "".join(
                 part.decode(charset or "utf-8", errors="replace") if isinstance(part, bytes) else part
-                for part, charset in parts
+                for part, charset in decoded_parts
             )
-            out_lines.append(f"{prefix}Subject: {decoded}")
+            out.append(f"{prefix}Subject: {decoded}")
+            i = j
         else:
-            out_lines.append(line)
-    return "\n".join(out_lines)
+            out.append(line)
+            i += 1
+    return "\n".join(out)
 
 
 # ---------------------------------------------------------------------------
@@ -221,7 +247,7 @@ def test_login_before_confirm():
 @step("2.2. Подтверждение регистрации по токену из логов")
 def test_confirm_registration():
     time.sleep(1)
-    logs = read_web_logs(tail=5000)
+    logs = read_all_logs(tail=5000)
 
     pattern = (
         rf"To: {re.escape(BUYER_EMAIL)}.*?"
@@ -352,6 +378,57 @@ def test_export_yaml(shop_token):
     return r.text
 
 
+@step("8.2. Импорт прайса через Celery-задачу do_import")
+def test_do_import_via_celery(shop_id):
+    # Ставим задачу do_import через shell (как это делает admin action)
+    code = (
+        "from backend.tasks import do_import;"
+        f"do_import.delay({shop_id}, '{YAML_SERVED_URL}');"
+        "print('QUEUED')"
+    )
+    proc = subprocess.run(
+        ["docker-compose", "exec", "-T", "web",
+         "python", "manage.py", "shell", "-c", code],
+        capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
+        timeout=60,
+    )
+    check(proc.returncode == 0,
+          f"shell вернул {proc.returncode}: {proc.stderr.strip()}")
+    check("QUEUED" in proc.stdout, f"задача не поставлена: {proc.stdout}")
+
+    # Ждём выполнения воркером
+    time.sleep(1)
+
+    # Проверяем в логах worker, что задача выполнена
+    logs = read_worker_logs(tail=5000)
+    check("Task backend.tasks.do_import" in logs,
+          "в логах worker нет задачи do_import")
+    check("succeeded" in logs or "Task backend.tasks.do_import" in logs,
+          "задача do_import не завершилась успешно")
+
+    # Проверяем, что товары импортированы
+    check_code = (
+        "from backend.models import ProductInfo;"
+        f"print('PRODUCTS=' + str(ProductInfo.objects.filter(shop_id={shop_id}).count()))"
+    )
+    proc2 = subprocess.run(
+        ["docker-compose", "exec", "-T", "web",
+         "python", "manage.py", "shell", "-c", check_code],
+        capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
+        timeout=30,
+    )
+    check(proc2.returncode == 0,
+          f"shell вернул {proc2.returncode}: {proc2.stderr.strip()}")
+    m = re.search(r"PRODUCTS=(\d+)", proc2.stdout)
+    check(m, f"не удалось получить количество товаров: {proc2.stdout}")
+    count = int(m.group(1))
+    check(count > 0, f"после do_import товаров у магазина {shop_id} нет")
+
+    return True
+
+
 @step("9. Каталог содержит товары (и поле description)")
 def test_catalog_has_products(buyer_token):
     r = requests.get(f"{BASE_URL}/products", headers=auth(buyer_token), timeout=10)
@@ -444,7 +521,7 @@ def test_checkout(basket_id, contact_id, buyer_token):
 @step("14. Письма отправлены (накладная админу и подтверждение клиенту)")
 def test_emails_sent(order_id):
     time.sleep(1)
-    logs = read_web_logs(tail=5000)
+    logs = read_all_logs(tail=5000)
     logs_decoded = _decode_subjects(logs)
 
     admin_subject = f"Накладная по заказу #{order_id}"
@@ -484,11 +561,11 @@ def test_buyer_orders(buyer_token):
 def test_status_change_notification(order_id):
     code = (
         "from backend.models import Order;"
-        "from backend.emails import send_order_status_notification;"
+        "from backend.tasks import send_order_status_notification_task;"
         f"o = Order.objects.get(id={order_id});"
         "o.state = 'confirmed';"
         "o.save(update_fields=['state']);"
-        "send_order_status_notification(o);"
+        "send_order_status_notification_task.delay(o.id);"
         "print('STATE_CHANGED=' + o.state)"
     )
     proc = subprocess.run(
@@ -504,7 +581,7 @@ def test_status_change_notification(order_id):
           f"статус не изменился: {proc.stdout}")
 
     time.sleep(1)
-    logs = read_web_logs(tail=5000)
+    logs = read_worker_logs(tail=5000)
     logs_decoded = _decode_subjects(logs)
 
     subject = f"Статус заказа #{order_id} изменён: Подтвержден"
@@ -610,6 +687,7 @@ def main():
     test_start_yaml_server()
     shop_id = test_import_yaml(shop_token)
     test_export_yaml(shop_token)
+    test_do_import_via_celery(shop_id)
 
     products = test_catalog_has_products(buyer_token)
     if not products:

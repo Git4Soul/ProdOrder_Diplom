@@ -11,11 +11,37 @@ Backend сервиса автоматизации закупок для розн
 
 Миграции применяются автоматически при старте контейнера `web` (`migrate` в `command`).
 
+### .env
+
+```
+POSTGRES_USER=postgres
+POSTGRES_PASSWORD=secret
+POSTGRES_DB=prod_order_db
+POSTGRES_HOST=db
+POSTGRES_PORT=5432
+
+DJANGO_SECRET_KEY=change-me
+DJANGO_DEBUG=True
+DJANGO_ALLOWED_HOSTS=localhost,127.0.0.1,web
+
+EMAIL_BACKEND=django.core.mail.backends.console.EmailBackend
+EMAIL_HOST=smtp.example.com
+EMAIL_PORT=587
+EMAIL_USE_TLS=True
+EMAIL_HOST_USER=
+EMAIL_HOST_PASSWORD=
+DEFAULT_FROM_EMAIL=noreply@prodorder.local
+ADMIN_ORDER_EMAIL=admin@prodorder.local
+
+CELERY_BROKER_URL=redis://redis:6379/0
+CELERY_RESULT_BACKEND=redis://redis:6379/0
+```
+
 ## Структура проекта
 
 ```
-backend/            # приложение: модели, сериализаторы, views, admin, emails, tokens
-prod_order/         # настройки Django
+backend/            # приложение: модели, сериализаторы, views, admin, emails, tokens, tasks, services
+prod_order/         # настройки Django, Сelery
 scripts/            # smoke_test.py
 shop1.yaml          # пример прайса для импорта
 Dockerfile
@@ -122,12 +148,32 @@ GET /api/partner/export
 (`send_order_status_notification` в `backend/emails.py`).
 В списке заказов отображается сумма (`total_display`).
 
+## Админка магазинов
+
+В `ShopAdmin` доступно действие **«Запустить импорт прайса (Celery)»** —
+ставит задачу `do_import` для выбранных магазинов. Если у магазина не заполнен
+`url`, выводится предупреждение.
+
+## Celery и асинхронные задачи
+
+Отправка писем вынесена в фоновые задачи Celery:
+
+- `send_registration_confirmation_task` — письмо с подтверждением регистрации;
+- `send_order_to_admin_task` — накладная администратору;
+- `send_order_confirmation_to_client_task` — подтверждение клиенту;
+- `send_order_status_notification_task` — уведомление о смене статуса заказа.
+
+Так же в задачи вынесен импорт из YAML:
+
+- `do_import` — импорт прайса поставщика из YAML (запускается из админки);
+
 ## Проверка
 
 `python scripts/smoke_test.py` — сквозной тест, включая:
 
 - регистрацию с подтверждением по email (аккаунт неактивен до подтверждения);
-- импорт и экспорт прайса поставщиком;
+- импорт прайса (синхронный через API и асинхронный через Celery `do_import`);
+- экспорт прайса поставщиком;
 - каталог с фильтрацией (`shop_id`, `category_id`) и поиском (`search`);
 - корзину, оформление заказа, проверку `total`;
 - email-уведомления (накладная администратору и подтверждение клиенту);

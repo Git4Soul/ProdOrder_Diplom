@@ -1,6 +1,6 @@
 from django.contrib import admin, messages
 
-from backend.emails import send_order_status_notification
+from backend.tasks import send_order_status_notification_task, do_import
 from backend.models import (
     User, Shop, Category, Product, ProductInfo, Parameter,
     ProductParameter, Contact, Order, OrderItem
@@ -17,9 +17,28 @@ class UserAdmin(admin.ModelAdmin):
 
 @admin.register(Shop)
 class ShopAdmin(admin.ModelAdmin):
-    list_display = ('name', 'user', 'state')
+    list_display = ('name', 'user', 'state', 'url')
     list_filter = ('state',)
     search_fields = ('name',)
+    fields = ('name', 'user', 'state', 'url')
+    actions = ['trigger_import']
+
+    @admin.action(description='Запустить импорт прайса (Celery)')
+    def trigger_import(self, request, queryset):
+        for shop in queryset:
+            if not shop.url:
+                self.message_user(
+                    request,
+                    f"У магазина {shop.name} не указан URL",
+                    level=messages.WARNING,
+                )
+                continue
+            do_import.delay(shop.id, shop.url)
+        self.message_user(
+            request,
+            "Задачи импорта поставлены в очередь",
+            level=messages.SUCCESS,
+        )
 
 
 @admin.register(Category)
@@ -95,7 +114,7 @@ class OrderAdmin(admin.ModelAdmin):
             order.save(update_fields=['state'])
             updated += 1
             try:
-                send_order_status_notification(order)
+                send_order_status_notification_task.delay(order.id)
                 notified += 1
             except Exception as e:
                 self.message_user(

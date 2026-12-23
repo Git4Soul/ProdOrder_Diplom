@@ -1,7 +1,5 @@
 import ujson as json
-from requests import get
 import yaml
-from yaml import load as load_yaml, Loader
 from django.core.exceptions import ValidationError
 from django.core.validators import URLValidator
 from django.db import IntegrityError
@@ -15,11 +13,12 @@ from rest_framework.permissions import AllowAny
 from django.utils.http import urlsafe_base64_decode
 from django.utils.encoding import force_str
 from backend.tokens import account_activation_token
+from backend.services import import_shop_yaml
 
-from backend.emails import (
-    send_order_to_admin,
-    send_order_confirmation_to_client,
-    send_registration_confirmation
+from backend.tasks import (
+    send_registration_confirmation_task,
+    send_order_to_admin_task,
+    send_order_confirmation_to_client_task,
 )
 
 from backend.models import (
@@ -57,9 +56,9 @@ class RegisterAccount(APIView):
 
         # Отправка письма с подтверждением
         try:
-            send_registration_confirmation(user)
+            send_registration_confirmation_task.delay(user.id)
         except Exception as e:
-            print(f"[emails] Не удалось отправить письмо регистрации: {e}")
+            print(f"[celery] Не удалось поставить задачу письма регистрации: {e}")
 
         return JsonResponse({
             'Status': True,
@@ -393,10 +392,10 @@ class OrderView(APIView):
         basket.save()
 
         try:
-            send_order_to_admin(basket)
-            send_order_confirmation_to_client(basket)
+            send_order_to_admin_task.delay(basket.id)
+            send_order_confirmation_to_client_task.delay(basket.id)
         except Exception as e:
-            print(f"[emails] Не удалось отправить письма по заказу #{basket.id}: {e}")
+            print(f"[celery] Не удалось поставить задачи писем по заказу #{basket.id}: {e}")
 
         return JsonResponse({'Status': True, 'order_id': basket.id})
 
@@ -449,49 +448,14 @@ class PartnerUpdate(APIView):
         except ValidationError:
             return JsonResponse({'Status': False, 'Errors': 'Некорректный URL'})
 
-        try:
-            stream = get(url).content
-            data = load_yaml(stream, Loader=Loader)
-        except Exception as e:
-            return JsonResponse({'Status': False, 'Errors': f'Ошибка загрузки YAML: {e}'})
+        # Найти или создать магазин для пользователя
+        shop, _ = Shop.objects.get_or_create(
+            user_id=request.user.id,
+            defaults={'name': request.user.email},   # временное имя, перезапишется из YAML
+        )
 
-        shop, _ = Shop.objects.get_or_create(name=data['shop'], user_id=request.user.id)
-
-        for category in data.get('categories', []):
-            category_object, _ = Category.objects.get_or_create(id=category['id'], defaults={'name': category['name']})
-            category_object.shops.add(shop.id)
-
-        # Полное обновление прайса магазина
-        ProductInfo.objects.filter(shop_id=shop.id).delete()
-
-        for item in data.get('goods', []):
-            product, created = Product.objects.get_or_create(
-                name=item['name'],
-                category_id=item['category'],
-                defaults={'description': item.get('description', '')},
-            )
-            # Если товар уже был, но описание пустое, а в YAML оно есть — обновим
-            if not created and item.get('description') and not product.description:
-                product.description = item['description']
-                product.save(update_fields=['description'])
-            product_info = ProductInfo.objects.create(
-                product_id=product.id,
-                external_id=item['id'],
-                model=item['model'],
-                price=item['price'],
-                price_rrc=item['price_rrc'],
-                quantity=item['quantity'],
-                shop_id=shop.id,
-            )
-            for name, value in item.get('parameters', {}).items():
-                parameter_object, _ = Parameter.objects.get_or_create(name=name)
-                ProductParameter.objects.create(
-                    product_info_id=product_info.id,
-                    parameter_id=parameter_object.id,
-                    value=value,
-                )
-
-        return JsonResponse({'Status': True})
+        result = import_shop_yaml(shop.id, url)
+        return JsonResponse(result)
 
 
 class PartnerExport(APIView):
