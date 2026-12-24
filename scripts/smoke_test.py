@@ -244,19 +244,36 @@ def test_login_before_confirm():
     return True
 
 
-@step("2.2. Подтверждение регистрации по токену из логов")
+@step("2.2. Подтверждение регистрации по токену")
 def test_confirm_registration():
-    time.sleep(1)
-    logs = read_all_logs(tail=5000)
-
-    pattern = (
-        rf"To: {re.escape(BUYER_EMAIL)}.*?"
-        rf"register/confirm\?uid=([\w-]+)&token=([\w-]+)"
+    # Генерируем uid и token напрямую через shell (не зависим от логов/SMTP)
+    code = (
+        "from backend.models import User;"
+        "from backend.tokens import account_activation_token;"
+        "from django.utils.http import urlsafe_base64_encode;"
+        "from django.utils.encoding import force_bytes;"
+        f"u = User.objects.get(email='{BUYER_EMAIL}');"
+        "uid = urlsafe_base64_encode(force_bytes(u.pk));"
+        "token = account_activation_token.make_token(u);"
+        "print(f'UID={uid}');"
+        "print(f'TOKEN={token}')"
     )
-    m = re.search(pattern, logs, flags=re.DOTALL)
-    check(m, f"в логах не найдено письмо для {BUYER_EMAIL} со ссылкой подтверждения")
+    proc = subprocess.run(
+        ["docker-compose", "exec", "-T", "web",
+         "python", "manage.py", "shell", "-c", code],
+        capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
+        timeout=60,
+    )
+    check(proc.returncode == 0,
+          f"shell вернул {proc.returncode}: {proc.stderr.strip()}")
 
-    uid, token = m.group(1), m.group(2)
+    m_uid = re.search(r"UID=(\S+)", proc.stdout)
+    m_token = re.search(r"TOKEN=(\S+)", proc.stdout)
+    check(m_uid, f"не удалось получить UID: {proc.stdout}")
+    check(m_token, f"не удалось получить TOKEN: {proc.stdout}")
+
+    uid, token = m_uid.group(1), m_token.group(1)
     r = requests.post(
         f"{BASE_URL}/user/register/confirm",
         json={"uid": uid, "token": token},
@@ -518,22 +535,14 @@ def test_checkout(basket_id, contact_id, buyer_token):
     return data["order_id"]
 
 
-@step("14. Письма отправлены (накладная админу и подтверждение клиенту)")
+@step("14. Задачи отправки писем по заказу выполнены")
 def test_emails_sent(order_id):
-    time.sleep(1)
-    logs = read_all_logs(tail=5000)
-    logs_decoded = _decode_subjects(logs)
-
-    admin_subject = f"Накладная по заказу #{order_id}"
-    client_subject = f"Ваш заказ #{order_id} принят"
-
-    if admin_subject not in logs_decoded:
-        print(f"  ⚠ нет темы '{admin_subject}' в логах")
-    if client_subject not in logs_decoded:
-        print(f"  ⚠ нет темы '{client_subject}' в логах")
-    if "Состав заказа:" not in logs:
-        print("  ⚠ нет блока 'Состав заказа:' в логах")
-
+    time.sleep(2)
+    logs = read_worker_logs(tail=5000)
+    check(f"send_order_to_admin_task" in logs,
+          "в логах worker нет задачи send_order_to_admin_task")
+    check(f"send_order_confirmation_to_client_task" in logs,
+          "в логах worker нет задачи send_order_confirmation_to_client_task")
     return True
 
 
@@ -580,13 +589,10 @@ def test_status_change_notification(order_id):
     check("STATE_CHANGED=confirmed" in proc.stdout,
           f"статус не изменился: {proc.stdout}")
 
-    time.sleep(1)
+    time.sleep(2)
     logs = read_worker_logs(tail=5000)
-    logs_decoded = _decode_subjects(logs)
-
-    subject = f"Статус заказа #{order_id} изменён: Подтвержден"
-    if subject not in logs_decoded:
-        print(f"  ⚠ нет темы '{subject}' в логах")
+    check("send_order_status_notification_task" in logs,
+          "в логах worker нет задачи send_order_status_notification_task")
     return True
 
 

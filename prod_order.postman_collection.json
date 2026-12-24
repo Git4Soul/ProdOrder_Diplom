@@ -1,0 +1,323 @@
+{
+  "info": {
+    "name": "prod_order API (buyer)",
+    "description": "Коллекция запросов для проверки API сервиса prod_order — сценарий покупателя. Шаг 2 требует ручного заполнения uid и confirm_token (см. README).",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "1. Регистрация покупателя",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"first_name\": \"Ivan\",\n  \"last_name\": \"Petrov\",\n  \"email\": \"{{buyer_email}}\",\n  \"password\": \"{{buyer_password}}\"\n}"
+        },
+        "url": "{{base_url}}/user/register"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));",
+              "let data;",
+              "try { data = pm.response.json(); } catch (e) { data = null; }",
+              "if (data) {",
+              "  pm.test('Status true', () => pm.expect(data.Status).to.eql(true));",
+              "  pm.test('user_id present', () => pm.expect(data.user_id).to.be.a('number'));",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. Подтверждение регистрации (POST)",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"uid\": \"{{uid}}\",\n  \"token\": \"{{confirm_token}}\"\n}"
+        },
+        "url": "{{base_url}}/user/register/confirm"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));",
+              "let data;",
+              "try { data = pm.response.json(); } catch (e) { data = null; }",
+              "if (data) {",
+              "  pm.test('Status true', () => pm.expect(data.Status).to.eql(true));",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Логин покупателя",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"email\": \"{{buyer_email}}\",\n  \"password\": \"{{buyer_password}}\"\n}"
+        },
+        "url": "{{base_url}}/user/login"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));",
+              "let data;",
+              "try { data = pm.response.json(); } catch (e) { data = null; }",
+              "if (data) {",
+              "  pm.test('Status true', () => pm.expect(data.Status).to.eql(true));",
+              "  if (data.token) { pm.environment.set('buyer_token', data.token); }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "4. Создание контакта",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Authorization", "value": "Token {{buyer_token}}" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"city\": \"Москва\",\n  \"street\": \"Ленина\",\n  \"phone\": \"+79990001122\"\n}"
+        },
+        "url": "{{base_url}}/user/contact"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));",
+              "let data;",
+              "try { data = pm.response.json(); } catch (e) { data = null; }",
+              "if (data) {",
+              "  pm.test('Status true', () => pm.expect(data.Status).to.eql(true));",
+              "  if (data.id) { pm.environment.set('contact_id', data.id); }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "5. Каталог товаров",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Token {{buyer_token}}" }],
+        "url": "{{base_url}}/products"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));",
+              "let data;",
+              "try { data = pm.response.json(); } catch (e) { data = null; }",
+              "if (data) {",
+              "  pm.test('каталог — массив', () => pm.expect(Array.isArray(data)).to.eql(true));",
+              "  if (data.length > 0) {",
+              "    pm.environment.set('shop_id', data[0].shop);",
+              "    pm.environment.set('first_product_info_id', data[0].id);",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "6. Поиск в каталоге",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Token {{buyer_token}}" }],
+        "url": "{{base_url}}/products?search=iPhone"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));",
+              "let data;",
+              "try { data = pm.response.json(); } catch (e) { data = null; }",
+              "if (data) {",
+              "  pm.test('результаты содержат iPhone', () => {",
+              "    if (data.length > 0) {",
+              "      pm.expect(data.every(p => p.product.name.toLowerCase().includes('iphone'))).to.eql(true);",
+              "    }",
+              "  });",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "7. Добавление в корзину",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Authorization", "value": "Token {{buyer_token}}" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"items\": [\n    {\"product_info\": {{first_product_info_id}}, \"quantity\": 2}\n  ]\n}"
+        },
+        "url": "{{base_url}}/basket"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));",
+              "let data;",
+              "try { data = pm.response.json(); } catch (e) { data = null; }",
+              "if (data) {",
+              "  pm.test('Status true', () => pm.expect(data.Status).to.eql(true));",
+              "  pm.test('processed > 0', () => pm.expect(data.processed).to.be.above(0));",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "8. Просмотр корзины",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Token {{buyer_token}}" }],
+        "url": "{{base_url}}/basket"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));",
+              "let data;",
+              "try { data = pm.response.json(); } catch (e) { data = null; }",
+              "if (data) {",
+              "  pm.test('есть ordered_items', () => pm.expect(data.ordered_items.length).to.be.above(0));",
+              "  if (data.id) { pm.environment.set('basket_id', data.id); }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "9. Оформление заказа",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Authorization", "value": "Token {{buyer_token}}" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"id\": {{basket_id}},\n  \"contact\": {{contact_id}}\n}"
+        },
+        "url": "{{base_url}}/order"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));",
+              "let data;",
+              "try { data = pm.response.json(); } catch (e) { data = null; }",
+              "if (data) {",
+              "  pm.test('Status true', () => pm.expect(data.Status).to.eql(true));",
+              "  if (data.order_id) { pm.environment.set('order_id', data.order_id); }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "10. Список заказов покупателя",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Token {{buyer_token}}" }],
+        "url": "{{base_url}}/order"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));",
+              "let data;",
+              "try { data = pm.response.json(); } catch (e) { data = null; }",
+              "if (data) {",
+              "  pm.test('ответ является массивом', () => pm.expect(data).to.be.an('array'));",
+              "  pm.test('есть заказы', () => pm.expect(data.length).to.be.above(0));",
+              "  if (data.length > 0) {",
+              "    pm.test('есть total', () => pm.expect(data[0]).to.have.property('total'));",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "11. Запрос сброса пароля",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"email\": \"{{buyer_email}}\"\n}"
+        },
+        "url": "{{base_url}}/user/password_reset"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

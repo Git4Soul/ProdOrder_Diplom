@@ -24,12 +24,13 @@ DJANGO_SECRET_KEY=change-me
 DJANGO_DEBUG=True
 DJANGO_ALLOWED_HOSTS=localhost,127.0.0.1,web
 
-EMAIL_BACKEND=django.core.mail.backends.console.EmailBackend
+EMAIL_BACKEND=django.core.mail.backends.smtp.EmailBackend
 EMAIL_HOST=smtp.example.com
 EMAIL_PORT=587
 EMAIL_USE_TLS=True
-EMAIL_HOST_USER=
-EMAIL_HOST_PASSWORD=
+EMAIL_USE_SSL=False
+EMAIL_HOST_USER=your_email@example.com
+EMAIL_HOST_PASSWORD=your_password_or_app_token
 DEFAULT_FROM_EMAIL=noreply@prodorder.local
 ADMIN_ORDER_EMAIL=admin@prodorder.local
 
@@ -37,28 +38,44 @@ CELERY_BROKER_URL=redis://redis:6379/0
 CELERY_RESULT_BACKEND=redis://redis:6379/0
 ```
 
+### Настройка почты
+
+Параметры задаются через `.env`. По умолчанию используется `smtp.EmailBackend` —
+письма уходят на реальный SMTP-сервер.
+
+Пример настроек для Gmail:
+
+```
+EMAIL_BACKEND=django.core.mail.backends.smtp.EmailBackend
+EMAIL_HOST=smtp.gmail.com
+EMAIL_PORT=587
+EMAIL_USE_TLS=True
+EMAIL_HOST_USER=your_email@gmail.com
+EMAIL_HOST_PASSWORD=your_app_password
+DEFAULT_FROM_EMAIL=your_email@gmail.com
+ADMIN_ORDER_EMAIL=admin@example.com
+```
+
+> Для Gmail нужен app password (не обычный пароль).
+
+Если нужно только проверить логику без реальной отправки — временно замените
+`EMAIL_BACKEND` на `django.core.mail.backends.console.EmailBackend`:
+письма будут печататься в лог контейнера `worker`.
+
 ## Структура проекта
 
 ```
-backend/            # приложение: модели, сериализаторы, views, admin, emails, tokens, tasks, services
-prod_order/         # настройки Django, Сelery
-scripts/            # smoke_test.py
-shop1.yaml          # пример прайса для импорта
+backend/ # модели, сериализаторы, views, admin, emails, tokens, tasks, services
+prod_order/ # настройки Django, celery.py
+scripts/ # smoke_test.py
+shop1.yaml # пример прайса для импорта
+prod_order.postman_collection.json # коллекция Postman (сценарий покупателя)
+prod_order.postman_environment.json # environment для коллекции
 Dockerfile
 docker-compose.yml
 requirements.txt
 manage.py
 ```
-
-### Настройка почты
-
-Параметры задаются через `.env`. В примере используется `console.EmailBackend`:
-письма печатаются в лог контейнера `web` (`docker-compose logs web`) и не уходят
-наружу — удобно для проверки.
-
-Чтобы отправлять реальные письма, замените `EMAIL_BACKEND` на
-`django.core.mail.backends.smtp.EmailBackend` и укажите данные SMTP-сервера
-в `EMAIL_HOST`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD`.
 
 ## API endpoints
 
@@ -169,13 +186,73 @@ GET /api/partner/export
 
 ## Проверка
 
+### Тесты
+
 `python scripts/smoke_test.py` — сквозной тест, включая:
 
-- регистрацию с подтверждением по email (аккаунт неактивен до подтверждения);
+- регистрацию с подтверждением по email (токен генерируется напрямую);
 - импорт прайса (синхронный через API и асинхронный через Celery `do_import`);
 - экспорт прайса поставщиком;
-- каталог с фильтрацией (`shop_id`, `category_id`) и поиском (`search`);
+- каталог с фильтрацией и поиском;
 - корзину, оформление заказа, проверку `total`;
-- email-уведомления (накладная администратору и подтверждение клиенту);
-- смену статуса заказа администратором и письмо клиенту;
+- проверку выполнения Celery-задач отправки писем в логах `worker`;
+- смену статуса заказа администратором и проверку задачи уведомления;
 - управление статусом приёма заказов поставщиком.
+
+При `smtp.EmailBackend` письма не печатаются в лог, поэтому шаги проверки писем
+адаптированы: проверяется факт выполнения Celery-задач в логах `worker`
+(`send_order_to_admin_task`, `send_order_confirmation_to_client_task`,
+`send_order_status_notification_task`), а не содержимое писем.
+
+### Коллекция Postman
+
+`prod_order.postman_collection.json` — коллекция запросов для проверки API
+(сценарий покупателя: регистрация → подтверждение → логин → контакт → каталог →
+поиск → корзина → заказ → список заказов → сброс пароля).
+
+### Запуск коллекции
+
+1. **Импортируйте коллекцию:**
+   - Postman → **File → Import** → выберите `prod_order.postman_collection.json`.
+   - Коллекция появится в левой панели: **Collections → prod_order API (buyer)**.
+
+2. **Импортируйте environment:**
+   - Postman → **File → Import** → выберите `prod_order.postman_environment.json`.
+   - В правом верхнем углу Postman выберите environment **«prod_order local»**
+     из выпадающего списка.
+
+3. **Проверьте переменные environment:**
+   - `base_url` = `http://localhost:8000/api` (обязательно с `/api`).
+   - `buyer_email` = `buyer_postman@example.com`.
+   - `buyer_password` = `secret123`.
+   - Остальные (`buyer_token`, `uid`, `confirm_token`, `contact_id`,
+     `basket_id`, `order_id`, `first_product_info_id`) заполняются автоматически
+     по ходу выполнения шагов.
+
+4. **Заполните `uid` и `confirm_token` для шага 2** (см. ниже).
+
+5. **Запускайте шаги по порядку** (сверху вниз):
+   1. Регистрация покупателя
+   2. Подтверждение регистрации (POST)
+   3. Логин покупателя
+   4. Создание контакта
+   5. Каталог товаров
+   6. Поиск в каталоге
+   7. Добавление в корзину
+   8. Просмотр корзины
+   9. Оформление заказа
+   10. Список заказов покупателя
+   11. Запрос сброса пароля
+
+### Получение `uid` и `confirm_token` для шага 2
+
+Шаг **2. Подтверждение регистрации (POST)** использует переменные `uid` и
+`confirm_token`. Заполните их в environment «prod_order local» перед запуском:
+
+```powershell
+docker-compose exec web python manage.py shell -c "from backend.models import User; from backend.tokens import account_activation_token; from django.utils.http import urlsafe_base64_encode; from django.utils.encoding import force_bytes; u = User.objects.get(email='buyer_postman@example.com'); print('uid=' + urlsafe_base64_encode(force_bytes(u.pk))); print('token=' + account_activation_token.make_token(u))"
+```
+
+Скопируйте значения в переменные environment:
+- `uid` = значение после `uid=`
+- `confirm_token` = значение после `token=`
